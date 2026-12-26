@@ -240,10 +240,9 @@ shortcuts. For example:
 | Klicky Pause | Control + Option + Shift + P |
 | Klicky Resume | Control + Option + Shift + R |
 
-If the keyboard shortcut is not triggered in your current application, check
-that **Use as Quick Action** and **Services Menu** are enabled in the shortcut's
-Details panel. Try the combination in another application, such as TextEdit,
-to help identify application-specific shortcut conflicts.
+If the keyboard shortcut is not triggered, open the shortcut's Details panel
+and reassign the keyboard shortcut. Choose a combination that is not reserved
+by macOS or another application, then try it in an application such as TextEdit.
 
 ### Verify playback and troubleshoot
 
@@ -274,7 +273,10 @@ playback change. Inspect the service status and resolve any errors before
 retrying.
 
 If you want to start Klicky for the current session without changing login
-startup, run:
+startup, use the installed executable path. For a source installation, run
+the command below. For Homebrew or another managed prefix, replace
+`"$HOME/.local/bin/klicky"` with the quoted full executable path identified
+earlier:
 
 ```bash
 "$HOME/.local/bin/klicky" service start
@@ -288,9 +290,9 @@ installed through Homebrew or another managed prefix.
 
 ### Remove the shortcuts
 
-Remove the keyboard assignments from the shortcut Details panel if you only
-want to disable the keyboard bindings, or delete **Klicky Pause** and
-**Klicky Resume** from the Shortcuts app to remove the actions entirely.
+To remove a keyboard assignment, open the shortcut's Details panel, click
+the **Run with** field and press Delete. To remove the actions entirely,
+delete **Klicky Pause** and **Klicky Resume** from the Shortcuts app.
 
 Removing these shortcuts does not uninstall Klicky, stop its engine or change
 login startup.
