@@ -390,6 +390,11 @@ A target can be silent, keep its original clip, or share another clip from the
 original pack. Silencing Space and assigning its clip to Return still lets
 Return use the original Space buffer.
 
+Only supported physical keys can be targets. A source can name any nonempty
+clip in the same prepared pack, using its exact spelling. For example, Space
+can use a clip named `soft-tap`, but `soft-tap` cannot be a target.
+The resolver reports a missing clip separately from a clip with no samples.
+
 Selected mode silences omitted keys and requires at least one entry, which
 may itself be silent. Fallback leaves omitted keys unchanged and accepts an
 empty list. Clear takes no list and restores the base mapping. The result

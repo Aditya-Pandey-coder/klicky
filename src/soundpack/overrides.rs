@@ -44,6 +44,7 @@ pub(crate) enum Error<'a> {
     DuplicateKey(usize, &'a str),
     UnsupportedSource(usize, &'a str),
     MissingClip(usize, &'a str),
+    EmptyClip(usize, &'a str),
 }
 
 /// Retain the original choices so a replacement never inherits resolved audio.
@@ -95,11 +96,10 @@ pub(crate) fn resolve<'a>(
             Source::Clip(id) => id,
             Source::CrossPack(id) => return Err(Error::UnsupportedSource(index, id)),
         };
-        let clip = base
-            .samples
-            .get(id)
-            .filter(|clip| !clip.is_empty())
-            .ok_or(Error::MissingClip(index, id))?;
+        let clip = base.samples.get(id).ok_or(Error::MissingClip(index, id))?;
+        if clip.is_empty() {
+            return Err(Error::EmptyClip(index, id));
+        }
         samples.insert(target.to_owned(), Some(Arc::clone(clip)));
     }
     Ok(Mapping { request, samples })
@@ -174,12 +174,31 @@ mod tests {
             (("Space", foreign), UnsupportedSource(1, "user/felt/Space")),
             (("KpReturn", Base), MissingClip(1, "KpReturn")),
             (("Space", Clip("KpReturn")), MissingClip(1, "KpReturn")),
-            (("Space", Clip("Tab")), MissingClip(1, "Tab")),
-            (("Tab", Base), MissingClip(1, "Tab")),
+            (("Space", Clip("Tab")), EmptyClip(1, "Tab")),
+            (("Tab", Base), EmptyClip(1, "Tab")),
         ] {
             let entries = [("Return", Silent), entry, ("Bogus", Silent)];
             assert_eq!(resolve(&base, selected(&entries)), Err(error));
         }
+    }
+
+    #[test]
+    fn custom_clip_names_are_exact_sources_only() {
+        let mut base = pack();
+        base.samples.insert("soft-tap".into(), Arc::new(vec![7]));
+        let mapping = resolve(&base, selected(&[("Space", Clip("soft-tap"))])).unwrap();
+        assert!(Arc::ptr_eq(
+            mapping.samples["Space"].as_ref().unwrap(),
+            &base.samples["soft-tap"]
+        ));
+        assert_eq!(
+            resolve(&base, selected(&[("Space", Clip("Soft-Tap"))])),
+            Err(MissingClip(0, "Soft-Tap"))
+        );
+        assert_eq!(
+            resolve(&base, selected(&[("soft-tap", Silent)])),
+            Err(UnknownKey(0, "soft-tap"))
+        );
     }
 
     #[test]
