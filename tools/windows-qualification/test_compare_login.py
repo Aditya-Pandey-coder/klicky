@@ -81,6 +81,50 @@ class LoginComparison(unittest.TestCase):
         self.assertFalse(row["fewer_than_five_ready"])
         self.assertEqual(row["seconds"]["ready"], {"n": 5, "median": 7, "min": 5, "max": 9})
 
+    def test_new_collector_tracks_explorer_starting_after_collector(self):
+        self.trial.update(schema_version=2, explorer_status="single_observed",
+                          explorer_started_utc="2026-01-01T00:00:03Z")
+        result = self.report(self.trial)
+        self.assertEqual(result["collector_schema_version"], 2)
+        self.assertEqual(result["idle"]["shortcut"]["seconds"]["ready"]["median"], 6)
+        with self.assertRaisesRegex(ValueError, "clock order"):
+            self.report(self.trial, baseline="explorer_started_utc")
+
+    def test_explorer_ambiguity_is_reported_and_blocks_explorer_baseline(self):
+        for status in ("unstable", "not_observed"):
+            with self.subTest(status=status):
+                trial = dict(self.trial, schema_version=2, explorer_status=status,
+                             explorer_started_utc=None)
+                row = self.report(trial)["idle"]["shortcut"]
+                self.assertEqual(row["explorer_" + status], 1)
+                with self.assertRaisesRegex(ValueError, "Explorer baseline unavailable"):
+                    self.report(trial, baseline="explorer_started_utc")
+
+    def test_reject_invalid_new_explorer_metadata_and_mixed_schemas(self):
+        current = dict(self.trial, schema_version=2, explorer_status="single_observed")
+        for change in ({"explorer_status": "unknown"},
+                       {"explorer_status": "unstable"},
+                       {"explorer_started_utc": "2025-12-31T23:59:59Z"},
+                       {"explorer_started_utc": "2026-01-01T00:04:00Z"}):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "Explorer"):
+                self.report(dict(current, **change))
+        with self.assertRaisesRegex(ValueError, "mismatched collector schema"):
+            self.report(self.trial, current)
+
+    def test_unstable_shell_or_missing_shell_blocks_route_difference(self):
+        trials = []
+        for day in range(1, 11):
+            trial = json.loads(json.dumps(self.trial).replace("2026-01-01", f"2026-01-{day:02}"))
+            trial.update(schema_version=2, explorer_status="single_observed")
+            if day % 2 == 0:
+                trial["route"] = "logon-task"
+                trial["first_engine_ready"]["observed_utc"] = f"2026-01-{day:02}T00:00:05Z"
+            trials.append(trial)
+        self.assertIsNotNone(self.report(*trials)["idle"]["shortcut_minus_task_seconds"])
+        for status in ("unstable", "not_observed"):
+            trials[0].update(explorer_status=status, explorer_started_utc=None)
+            self.assertIsNone(self.report(*trials)["idle"]["shortcut_minus_task_seconds"])
+
     def test_difference_respects_uncertainty_and_missing_observations(self):
         trials = []
         for day in range(1, 11):
