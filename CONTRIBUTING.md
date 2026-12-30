@@ -70,6 +70,7 @@ Please keep credits factual and limited to the work being contributed. You can r
 
 ## Contribution board
 
+
 The pinned [contributor tracker](https://github.com/Muneer320/klicky/issues/396)
 lists open tasks, descriptions, labels, assignments and pull requests. Its generated
 section refreshes on issue and PR changes and around 00:17 and 12:17 UTC each
@@ -106,6 +107,15 @@ Use the [contribution board](https://github.com/users/Muneer320/projects/1) to
 find available work and check its current status. Keep discussion on the original
 issue or pull request and link related work to avoid duplicates. Submit pull
 requests to this repository using the workflow above.
+
+## Documentation drift audit
+
+The manual [documentation drift audit workflow](.github/workflows/docs-drift-audit.yml) checks documentation surfaces against the latest stable release tag and default-branch revision. Its monthly schedule stays disabled until issue `#219` baseline reconciliation closes, so runs opened before `#219` closes are marked `[Pre-baseline]`.
+
+The workflow runs on `workflow_dispatch` with `contents: read` and `issues: write` permissions, checks out the default branch with `persist-credentials: false`, and never modifies documentation or wiki pages automatically. It paginates open `documentation` issues and skips issue creation when an open issue already contains `<!-- docs-drift-audit -->` or when the repository is archived.
+
+Run `python3 -B -m unittest scripts/test_docs_drift_audit.py` for offline tests, or `python3 -B scripts/docs_drift_audit.py --sample` to preview the sample checklist locally without creating a GitHub issue.
+
 
 ## Development setup
 
