@@ -13,8 +13,8 @@ function Assert-Status($Observation, $Expected) {
 }
 
 $first = [pscustomobject]@{ Id = 10; StartTime = [datetime]'2026-01-01T00:00:01Z' }
-$replacement = [pscustomobject]@{ Id = 11; StartTime = $first.StartTime.AddSeconds(1) }
-$reusedId = [pscustomobject]@{ Id = 10; StartTime = $replacement.StartTime }
+$replacement = [pscustomobject]@{ Id = 11; StartTime = $first.StartTime }
+$reusedId = [pscustomobject]@{ Id = 10; StartTime = $first.StartTime.AddSeconds(1) }
 $unreadable = [pscustomobject]@{ Id = 10; StartTime = $null }
 
 # Explorer may not exist when the passive collector starts.
@@ -27,7 +27,7 @@ Update-LoginExplorerObservation $state @($first)
 Assert-Status $state 'single_observed'
 if ($state.started_utc -ne $first.StartTime.ToUniversalTime()) { throw 'Incorrect Explorer baseline' }
 
-# A disappearance, changed identity (including PID reuse), or ambiguous sample
+# A disappearance, PID-only change, start-time-only change, or ambiguous sample
 # cannot give a qualified Explorer baseline, even if later samples look normal.
 foreach ($sample in @(@{ processes = @() }, @{ processes = @($replacement) },
         @{ processes = @($reusedId) }, @{ processes = @($first, $replacement) },

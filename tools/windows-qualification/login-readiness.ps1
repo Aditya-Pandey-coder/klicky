@@ -134,6 +134,10 @@ while ($clock.Elapsed.TotalSeconds -lt $Seconds) {
     if ($remainingMs -gt 0) { Start-Sleep -Milliseconds ([Math]::Min($PollMs, $remainingMs)) }
 }
 
+# Sample the end of the polling window, including after the final sleep.
+Update-LoginExplorerObservation $explorer @(Get-SessionProcess 'explorer')
+$finished = [datetimeoffset]::UtcNow
+
 $trial = [ordered]@{
     schema_version = 2
     route = $Route
@@ -145,7 +149,7 @@ $trial = [ordered]@{
     explorer_status = $explorer.status
     explorer_started_utc = if ($explorer.status -eq 'single_observed') { $explorer.started_utc }
     collector_started_utc = $started
-    collector_finished_utc = [datetimeoffset]::UtcNow
+    collector_finished_utc = $finished
     first_observed_desktop_started_utc = $firstDesktop
     first_diagnostics_reply_utc = $firstReply
     first_observed_windows_audio_service_running_utc = $audioServiceRunning

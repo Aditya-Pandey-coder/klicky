@@ -109,7 +109,7 @@ def compare(paths, baseline):
     for path in paths:
         try:
             trial = json.loads(path.read_text(encoding="utf-8-sig"))
-            if trial["schema_version"] not in (1, 2):
+            if type(trial["schema_version"]) is not int or trial["schema_version"] not in (1, 2):
                 raise ValueError("unsupported schema")
             current = tuple(trial[k] for k in MATCH)
             if not all(current) or (identity is not None and current != identity):
@@ -142,7 +142,7 @@ def difference(shortcut, task):
     if len(shortcut) != len(task) or len(task) < 5:
         return None
     if any(r["ready"] is None or r["overlap"] or r["multiple_instances"]
-           or r["explorer_status"] in ("not_observed", "unstable")
+           or r["explorer_status"] != "single_observed"
            for r in shortcut + task):
         return None
 
