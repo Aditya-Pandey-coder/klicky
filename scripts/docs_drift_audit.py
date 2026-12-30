@@ -333,7 +333,7 @@ def build_audit_body(ctx: AuditContext, repo_root: Path | None = None) -> str:
 
     return (
     f"{AUDIT_MARKER}\n\n"
-    f"{baseline_banner}"
+    f"{baseline_banner}\n\n"
     "## Audit metadata\n\n"
     f"- **Repository:** `{ctx.repo}`\n"
     f"- **Audit date (UTC):** `{ctx.audit_date}`\n"
