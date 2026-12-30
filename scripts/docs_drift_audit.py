@@ -40,6 +40,8 @@ REVIEWED_SURFACES: tuple[tuple[str, str], ...] = (
 
 class AuditError(RuntimeError):
     """Raised when the audit cannot safely read repository or issue state."""
+
+
 @dataclass(frozen=True)
 class AuditContext:
     repo: str
@@ -49,6 +51,7 @@ class AuditContext:
     latest_stable_sha: str
     audit_date: str
     pre_baseline: bool
+    sample_mode: bool = False
 
 
 def _parse_next_link(link_header: str | None) -> str | None:
@@ -87,6 +90,8 @@ def find_existing_audit_issue(issues: list[dict]) -> dict | None:
     if not matches:
         return None
     return min(matches, key=lambda item: int(item.get("number", 0)))
+
+
 class GitHubAuditClient:
     """Minimal standard-library GitHub REST client with bounded pagination."""
 
@@ -135,7 +140,6 @@ class GitHubAuditClient:
 
         try:
             data = json.loads(raw) if raw else {}
-
         except json.JSONDecodeError as exc:
             raise AuditError(f"Invalid JSON from GitHub API on {url}") from exc
         return data, link_header
@@ -157,19 +161,8 @@ class GitHubAuditClient:
             raise AuditError(f"Unrecognized state for #{issue_number}: {state!r}")
         return state
 
-    def fetch_branch_head_sha(self, branch: str) -> str:
-        encoded = urllib.parse.quote(branch, safe="")
-        url = f"{API_ROOT}/repos/{self.repo}/branches/{encoded}"
-        data, _ = self._request_json(url)
-        if not isinstance(data, dict):
-            raise AuditError("Unexpected branch metadata payload")
-        commit = data.get("commit")
-        if not isinstance(commit, dict) or not commit.get("sha"):
-            raise AuditError("Missing branch head commit SHA")
-        return str(commit["sha"])
-
     def fetch_tag_commit_sha(self, tag: str) -> str:
-        if not tag or tag == "unreleased":
+        if not tag or tag == "unknown":
             return "unknown"
         encoded = urllib.parse.quote(tag, safe="")
         url = f"{API_ROOT}/repos/{self.repo}/git/ref/tags/{encoded}"
@@ -186,7 +179,6 @@ class GitHubAuditClient:
         if obj_type == "tag" and obj_sha:
             tag_url = f"{API_ROOT}/repos/{self.repo}/git/tags/{obj_sha}"
             tag_data, _ = self._request_json(tag_url)
-
             if isinstance(tag_data, dict):
                 target = tag_data.get("object")
                 if isinstance(target, dict) and target.get("sha"):
@@ -210,7 +202,7 @@ class GitHubAuditClient:
                     return tag, self.fetch_tag_commit_sha(tag)
             next_url = _parse_next_link(link_header)
             pages += 1
-        return "unreleased", "unknown"
+        return "unknown", "unknown"
 
     def fetch_open_issues(self) -> list[dict]:
         query = urllib.parse.urlencode({"state": "open", "per_page": "100", "page": "1"})
@@ -235,7 +227,6 @@ class GitHubAuditClient:
             method="POST",
             payload={"title": title, "body": body, "labels": labels},
         )
-
         if not isinstance(data, dict) or "number" not in data:
             raise AuditError("Issue creation did not return a valid issue payload")
         return data
@@ -245,21 +236,38 @@ class GitHubAuditClient:
         self._request_json(url, method="PATCH", payload={"state": "closed"})
 
 
-def _read_local_head_sha(repo_root: Path) -> str:
-    try:
-        proc = subprocess.run(
-            ["git", "rev-parse", "HEAD"],
-            cwd=repo_root,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        return proc.stdout.strip() or "unknown"
-    except (OSError, subprocess.CalledProcessError):
-        return "unknown"
+def resolve_checkout_head_sha(
+    repo_root: Path | None,
+    *,
+    expected_sha: str | None = None,
+    env_sha: str | None = None,
+) -> str:
+    sha = ""
+    if repo_root is not None:
+        try:
+            proc = subprocess.run(
+                ["git", "rev-parse", "HEAD"],
+                cwd=repo_root,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            sha = proc.stdout.strip()
+        except (OSError, subprocess.CalledProcessError):
+            sha = ""
+    if not sha or sha == "unknown":
+        sha = (env_sha if env_sha is not None else os.environ.get("GITHUB_SHA", "")).strip()
+    if not sha or sha == "unknown":
+        raise AuditError("Unable to resolve checked-out HEAD commit SHA.")
+    if expected_sha:
+        exp = expected_sha.strip()
+        if exp and not (sha.startswith(exp) or exp.startswith(sha)):
+            raise AuditError(
+                f"Checkout HEAD SHA {sha} does not match expected SHA {exp}."
+            )
+    return sha
 
-
-def _read_local_latest_tag(repo_root: Path) -> tuple[str, str]:
+def _read_local_sample_tag(repo_root: Path) -> tuple[str, str]:
     try:
         proc = subprocess.run(
             ["git", "tag", "--sort=-creatordate"],
@@ -281,7 +289,7 @@ def _read_local_latest_tag(repo_root: Path) -> tuple[str, str]:
                 return tag, sha_proc.stdout.strip() or "unknown"
     except (OSError, subprocess.CalledProcessError):
         pass
-    return "v0.9.0", "unknown"
+    return "sample-only (no local release tag)", "unknown"
 
 
 def build_audit_title(ctx: AuditContext) -> str:
@@ -292,11 +300,16 @@ def build_audit_title(ctx: AuditContext) -> str:
 def build_audit_body(ctx: AuditContext, repo_root: Path | None = None) -> str:
     short_rev = ctx.reviewed_revision[:12] if ctx.reviewed_revision != "unknown" else "unknown"
     short_tag_sha = ctx.latest_stable_sha[:12] if ctx.latest_stable_sha != "unknown" else "unknown"
-    snapshot_note = (
-        f"Matches `{ctx.latest_stable_tag}` (`{short_tag_sha}`)"
-        if short_rev != "unknown" and short_rev == short_tag_sha
-        else f"Diverges from `{ctx.latest_stable_tag}` (`{short_tag_sha}`)"
-    )
+
+    if ctx.latest_stable_tag == "unknown" or short_tag_sha == "unknown":
+        snapshot_note = (
+            f"Release tag or target commit is unknown (`{ctx.latest_stable_tag}` / `{short_tag_sha}`); "
+            "compare manually before classifying shipped claims."
+        )
+    elif short_rev != "unknown" and short_rev == short_tag_sha:
+        snapshot_note = f"Matches `{ctx.latest_stable_tag}` (`{short_tag_sha}`)"
+    else:
+        snapshot_note = f"Differs from `{ctx.latest_stable_tag}` (`{short_tag_sha}`); verify post-release changes."
 
     if ctx.pre_baseline:
         baseline_banner = (
@@ -316,48 +329,63 @@ def build_audit_body(ctx: AuditContext, repo_root: Path | None = None) -> str:
         present = (repo_root / rel_path).is_file() if repo_root is not None else True
         status = "Present" if present else "Missing"
         surface_rows.append(f"| `{rel_path}` | {description} | {status} |")
-    surface_table = "".join(surface_rows)
+    surface_table = "\n".join(surface_rows)
 
-    shipped_line = (
-        f"- **Shipped in `{ctx.latest_stable_tag}` (`{short_tag_sha}`):** "
-        "Core CLI playback, sound packs, and documented config keys verified against tag `{tag}`."
-    ).format(tag=ctx.latest_stable_tag)
+    if ctx.latest_stable_tag == "unknown":
+        shipped_line = (
+            "- [ ] **Shipped release claims (release tag unknown):** "
+            "Identify the latest published release tag and verify documented CLI playback, sound packs, and config keys against it."
+        )
+    else:
+        shipped_line = (
+            f"- [ ] **Shipped in `{ctx.latest_stable_tag}` (`{short_tag_sha}`):** "
+            f"Verify documented CLI playback, sound packs, and config keys against tag `{ctx.latest_stable_tag}`."
+        )
+
     unreleased_line = (
-        "- **Unreleased / source-only on `{branch}` (`{rev}`):** "
-        "Behavior added after `{tag}` must be labeled unreleased/source-only until tagged."
-    ).format(branch=ctx.default_branch, rev=short_rev, tag=ctx.latest_stable_tag)
+        f"- [ ] **Unreleased / source-only on `{ctx.default_branch}` (`{short_rev}`):** "
+        "Confirm behavior added after the latest stable release is labeled unreleased/source-only until tagged."
+    )
     unverified_line = (
-        "- **Unverified platform claims:** "
-        "Any OS or desktop-environment behavior not backed by CI or recorded test evidence must be marked unverified."
+        "- [ ] **Unverified platform claims:** "
+        "Confirm any OS or desktop-environment behavior not backed by CI or recorded test evidence is marked unverified."
+    )
+
+    sample_note = (
+        "- **Mode:** `sample-only` (offline preview generated from local checkout; no GitHub API calls made)\n"
+        if ctx.sample_mode
+        else ""
     )
 
     return (
-    f"{AUDIT_MARKER}\n\n"
-    f"{baseline_banner}\n\n"
-    "## Audit metadata\n\n"
-    f"- **Repository:** `{ctx.repo}`\n"
-    f"- **Audit date (UTC):** `{ctx.audit_date}`\n"
-    f"- **Reviewed default-branch revision:** `{ctx.default_branch}` (`{short_rev}`)\n"
-    f"- **Latest stable release tag:** `{ctx.latest_stable_tag}` (`{short_tag_sha}`)\n"
-    f"- **Snapshot alignment:** {snapshot_note}\n"
-    f"- **Baseline status:** `{'pre-baseline (#219 open)' if ctx.pre_baseline else 'post-baseline'}`\n\n"
-    "## Reviewed documentation surfaces\n\n"
-    "| Surface | Scope | Status |\n"
-    "| --- | --- | --- |\n"
-    f"{surface_table}\n\n"
-    "- [ ] Wiki navigation and external field guide links checked against current docs and release notes.\n\n"
-    "## Release-alignment classification\n\n"
-    f"{shipped_line}\n"
-    f"{unreleased_line}\n"
-    f"{unverified_line}\n\n"
-    "## Drift findings and bounded follow-up issues\n\n"
-    f"- [ ] Verify whether `CHANGELOG.md` Unreleased entries match commits since `{ctx.latest_stable_tag}` (link bounded follow-up issue if drift is confirmed).\n"
-    "- [ ] Record any confirmed drift items below and link bounded follow-up issues rather than bundling broad rewrites.\n\n"
-    "## Triage and closure rules\n\n"
-    "- Keep this checklist bounded to documentation and release-alignment triage.\n"
-    "- Open separate focused issues or small PRs for confirmed drift; never edit docs or wiki pages automatically from this workflow.\n"
-    "- Close this audit issue once triage is complete and follow-up issues are linked.\n"
-).format(tag=ctx.latest_stable_tag)
+        f"{AUDIT_MARKER}\n\n"
+        f"{baseline_banner}\n\n"
+        "## Audit metadata\n\n"
+        f"- **Repository:** `{ctx.repo}`\n"
+        f"- **Audit date (UTC):** `{ctx.audit_date}`\n"
+        f"- **Reviewed checkout revision:** `{ctx.default_branch}` (`{short_rev}`)\n"
+        f"- **Latest stable release tag:** `{ctx.latest_stable_tag}` (`{short_tag_sha}`)\n"
+        f"- **Snapshot alignment:** {snapshot_note}\n"
+        f"- **Baseline status:** `{'pre-baseline (#219 open)' if ctx.pre_baseline else 'post-baseline'}`\n"
+        f"{sample_note}\n"
+        "## Reviewed documentation surfaces\n\n"
+        "| Surface | Scope | Status |\n"
+        "|---|---|---|\n"
+        f"{surface_table}\n\n"
+        "- [ ] Wiki navigation and external field guide links checked against current docs and release notes.\n\n"
+        "## Release-alignment classification\n\n"
+        f"{shipped_line}\n"
+        f"{unreleased_line}\n"
+        f"{unverified_line}\n\n"
+        "## Drift findings and bounded follow-up issues\n\n"
+        "- [ ] Verify whether `CHANGELOG.md` Unreleased entries match commits since the latest stable release (link bounded follow-up issue if drift is confirmed).\n"
+        "- [ ] Record any confirmed drift items below and link bounded follow-up issues rather than bundling broad rewrites.\n\n"
+        "## Triage and closure rules\n\n"
+        "- Keep this checklist bounded to documentation and release-alignment triage.\n"
+        "- Open separate focused issues or small PRs for confirmed drift; never edit docs or wiki pages automatically from this workflow.\n"
+        "- Close this audit issue once triage is complete and follow-up issues are linked.\n"
+    )
+
 
 def run_audit(
     client: GitHubAuditClient,
@@ -366,7 +394,22 @@ def run_audit(
     pre_baseline_override: bool | None,
     audit_date: str,
     repo_root: Path | None = None,
+    reviewed_revision: str | None = None,
+    expected_sha: str | None = None,
 ) -> tuple[int, str]:
+    checkout_sha = reviewed_revision or resolve_checkout_head_sha(
+        repo_root,
+        expected_sha=expected_sha,
+        env_sha=os.environ.get("GITHUB_SHA"),
+    )
+
+    if expected_sha and reviewed_revision and reviewed_revision != "unknown":
+        exp = expected_sha.strip()
+        rev = reviewed_revision.strip()
+        if exp and not (rev.startswith(exp) or exp.startswith(rev)):
+            raise AuditError(
+                f"Checkout HEAD SHA {rev} does not match expected SHA {exp}."
+            )
     repo_meta = client.fetch_repo_metadata()
     if repo_meta.get("archived") or repo_meta.get("disabled"):
         return 0, f"Skipped audit: repository {client.repo} is archived or disabled."
@@ -385,22 +428,22 @@ def run_audit(
         baseline_state = client.fetch_issue_state(BASELINE_ISSUE_NUMBER)
         pre_baseline = baseline_state == "open"
 
-    reviewed_revision = client.fetch_branch_head_sha(default_branch)
     latest_tag, latest_tag_sha = client.fetch_latest_stable_release()
     ctx = AuditContext(
         repo=client.repo,
         default_branch=default_branch,
-        reviewed_revision=reviewed_revision,
+        reviewed_revision=checkout_sha,
         latest_stable_tag=latest_tag,
         latest_stable_sha=latest_tag_sha,
         audit_date=audit_date,
         pre_baseline=pre_baseline,
+        sample_mode=False,
     )
     title = build_audit_title(ctx)
     body = build_audit_body(ctx, repo_root=repo_root)
 
     if not publish:
-        return 0, f"Dry run (no issue created):Title: {title}{body}"
+        return 0, f"Dry run (no issue created): Title: {title}\n\n{body}"
 
     created = client.create_issue(title, body, AUDIT_LABELS)
     created_number = int(created["number"])
@@ -434,6 +477,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Print a deterministic offline sample checklist without calling GitHub.",
     )
+    parser.add_argument(
+        "--expected-sha",
+        default=None,
+        help="Verify checked-out HEAD matches the expected workflow commit SHA.",
+    )
     baseline_group = parser.add_mutually_exclusive_group()
     baseline_group.add_argument(
         "--pre-baseline",
@@ -453,16 +501,27 @@ def main(argv: list[str] | None = None) -> int:
     repo_root = Path(__file__).resolve().parent.parent
     audit_date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
+    try:
+        checkout_sha = resolve_checkout_head_sha(
+            repo_root,
+            expected_sha=args.expected_sha,
+            env_sha=os.environ.get("GITHUB_SHA"),
+        )
+    except AuditError as exc:
+        print(f"Audit failed closed: {exc}", file=sys.stderr)
+        return 1
+
     if args.sample:
-        latest_tag, latest_sha = _read_local_latest_tag(repo_root)
+        latest_tag, latest_sha = _read_local_sample_tag(repo_root)
         ctx = AuditContext(
             repo=args.repo,
             default_branch="master",
-            reviewed_revision=_read_local_head_sha(repo_root),
+            reviewed_revision=checkout_sha,
             latest_stable_tag=latest_tag,
             latest_stable_sha=latest_sha,
             audit_date=audit_date,
             pre_baseline=not args.post_baseline,
+            sample_mode=True,
         )
         print(f"Title: {build_audit_title(ctx)}")
         print(build_audit_body(ctx, repo_root=repo_root))
@@ -488,6 +547,8 @@ def main(argv: list[str] | None = None) -> int:
             pre_baseline_override=baseline_override,
             audit_date=audit_date,
             repo_root=repo_root,
+            reviewed_revision=checkout_sha,
+            expected_sha=args.expected_sha,
         )
     except AuditError as exc:
         print(f"Audit failed closed: {exc}", file=sys.stderr)

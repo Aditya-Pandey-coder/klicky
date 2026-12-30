@@ -310,3 +310,7 @@ Only submit recordings you created or have permission to redistribute. Include t
 ## Style
 
 Public documentation uses direct technical language, minimal emoji, and no em dashes. Prefer short paragraphs and concrete claims backed by code or measurements. Include details the intended reader needs; link to the canonical guide rather than repeating it or explaining unrelated implementation internals.
+
+## Documentation drift and release-alignment audit
+
+Maintainers can run `.github/workflows/docs-drift-audit.yml` via `workflow_dispatch` (or inspect a local sample with `python3 -B scripts/docs_drift_audit.py --sample` and run offline tests with `python3 -B -m unittest scripts/test_docs_drift_audit.py`) to open or refresh a single bounded triage issue marked `[Pre-baseline]` until `#219` closes.

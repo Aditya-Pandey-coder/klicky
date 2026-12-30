@@ -5,7 +5,9 @@ from __future__ import annotations
 
 from pathlib import Path
 import sys
+import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import docs_drift_audit as audit  # noqa: E402
@@ -26,8 +28,12 @@ class FakeAuditClient(audit.GitHubAuditClient):
         super().__init__(repo="Muneer320/klicky", token="")
         self.archived = archived
         self.baseline_state = baseline_state
-        self.open_issues_pages = open_issues_pages or [[]]
-        self.releases_pages = releases_pages or [[{"tag_name": "v0.9.0", "prerelease": False}]]
+        self.open_issues_pages = open_issues_pages if open_issues_pages is not None else [[]]
+        self.releases_pages = (
+            releases_pages
+            if releases_pages is not None
+            else [[{"tag_name": "v0.9.0", "prerelease": False}]]
+        )
         self.fail_on = fail_on
         self.created_issues: list[dict] = []
         self.closed_issues: list[int] = []
@@ -56,8 +62,6 @@ class FakeAuditClient(audit.GitHubAuditClient):
             return {"default_branch": "master", "archived": self.archived, "disabled": False}, None
         if url.endswith("/issues/219"):
             return {"number": 219, "state": self.baseline_state}, None
-        if url.endswith("/branches/master"):
-            return {"commit": {"sha": "abcdef1234567890"}}, None
         if "/git/ref/tags/" in url:
             return {"object": {"type": "commit", "sha": "1111112222223333"}}, None
         if "/releases?" in url:
@@ -114,11 +118,75 @@ class FakeAuditClient(audit.GitHubAuditClient):
 
 
 class DocsDriftAuditTests(unittest.TestCase):
+    def test_surface_table_renders_each_surface_on_its_own_markdown_row(self) -> None:
+        ctx = audit.AuditContext(
+            repo="Muneer320/klicky",
+            default_branch="master",
+            reviewed_revision="abcdef1234567890",
+            latest_stable_tag="v0.9.0",
+            latest_stable_sha="1111112222223333",
+            audit_date="2026-12-30",
+            pre_baseline=True,
+        )
+        body = audit.build_audit_body(ctx, repo_root=Path(__file__).resolve().parent.parent)
+        table_rows = [
+            line
+            for line in body.splitlines()
+            if line.startswith("| `") and line.endswith(" |")
+        ]
+        self.assertEqual(len(table_rows), len(audit.REVIEWED_SURFACES))
+        for rel_path, _ in audit.REVIEWED_SURFACES:
+            self.assertTrue(any(row.startswith(f"| `{rel_path}` |") for row in table_rows))
+
+    def test_unknown_release_tag_avoids_false_divergence_and_unperformed_claims(self) -> None:
+        client = FakeAuditClient(releases_pages=[[]])
+        code, msg = audit.run_audit(
+            client,
+            publish=True,
+            pre_baseline_override=None,
+            audit_date="2026-12-30",
+            reviewed_revision="abcdef1234567890",
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(len(client.created_issues), 1)
+        body = str(client.created_issues[0]["body"])
+        self.assertIn("Release tag or target commit is unknown", body)
+        self.assertNotIn("Diverges from", body)
+        self.assertNotIn("Differs from", body)
+        self.assertNotIn("v0.9.0", body)
+        self.assertIn("- [ ] **Shipped release claims (release tag unknown):**", body)
+
+    def test_checkout_head_sha_is_used_and_mismatch_aborts_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_proc = unittest.mock.Mock(stdout="deadbeef1234567890abcdef\n")
+            with patch("subprocess.run", return_value=fake_proc):
+                sha = audit.resolve_checkout_head_sha(
+                    Path(tmp),
+                    expected_sha="deadbeef1234567890abcdef",
+                )
+                self.assertEqual(sha, "deadbeef1234567890abcdef")
+
+                with self.assertRaises(audit.AuditError):
+                    audit.resolve_checkout_head_sha(
+                        Path(tmp),
+                        expected_sha="999999999999999999999999",
+                    )
+
+        client = FakeAuditClient()
+        with self.assertRaises(audit.AuditError):
+            audit.run_audit(
+                client,
+                publish=True,
+                pre_baseline_override=None,
+                audit_date="2026-12-30",
+                reviewed_revision="deadbeef1234",
+                expected_sha="111111111111",
+            )
+        self.assertEqual(client.created_issues, [])
+
     def test_deduplicates_renamed_and_unlabeled_issue_across_pages(self) -> None:
         client = FakeAuditClient(
             open_issues_pages=[
-
-
                 [
                     {
                         "number": 10,
@@ -131,21 +199,18 @@ class DocsDriftAuditTests(unittest.TestCase):
                     {
                         "number": 412,
                         "title": "Renamed: Monthly release alignment review",
-                        "body": (
-    f"Header\n"
-    f"{audit.AUDIT_MARKER}\n"
-    f"Checklist"
-),
+                        "body": f"Header\n{audit.AUDIT_MARKER}\nChecklist",
                         "user": {"login": "github-actions[bot]"},
                     }
                 ],
             ]
-                                )
+        )
         code, msg = audit.run_audit(
             client,
             publish=True,
             pre_baseline_override=None,
             audit_date="2026-12-30",
+            reviewed_revision="abcdef1234567890",
         )
         self.assertEqual(code, 0)
         self.assertIn("#412", msg)
@@ -169,6 +234,7 @@ class DocsDriftAuditTests(unittest.TestCase):
             publish=True,
             pre_baseline_override=None,
             audit_date="2026-12-30",
+            reviewed_revision="abcdef1234567890",
         )
         self.assertEqual(code, 0)
         self.assertIn("Created audit issue #901", msg)
@@ -186,10 +252,11 @@ class DocsDriftAuditTests(unittest.TestCase):
             publish=False,
             pre_baseline_override=None,
             audit_date="2026-12-30",
+            reviewed_revision="abcdef1234567890",
         )
         self.assertEqual(code, 0)
         self.assertIn("`v0.9.0`", msg)
-        self.assertNotIn("`unreleased`", msg)
+        self.assertNotIn("`unknown` (`unknown`)", msg)
 
     def test_derives_post_baseline_mode_when_issue_219_is_closed(self) -> None:
         client = FakeAuditClient(baseline_state="closed")
@@ -198,6 +265,7 @@ class DocsDriftAuditTests(unittest.TestCase):
             publish=True,
             pre_baseline_override=None,
             audit_date="2026-12-30",
+            reviewed_revision="abcdef1234567890",
         )
         self.assertEqual(code, 0)
         self.assertEqual(len(client.created_issues), 1)
@@ -212,6 +280,7 @@ class DocsDriftAuditTests(unittest.TestCase):
             publish=True,
             pre_baseline_override=None,
             audit_date="2026-12-30",
+            reviewed_revision="abcdef1234567890",
         )
         self.assertEqual(code, 0)
         self.assertIn("archived", msg)
@@ -226,10 +295,11 @@ class DocsDriftAuditTests(unittest.TestCase):
                     publish=True,
                     pre_baseline_override=None,
                     audit_date="2026-12-30",
+                    reviewed_revision="abcdef1234567890",
                 )
             self.assertEqual(client.created_issues, [])
 
-    def test_sample_checklist_distinguishes_shipped_unreleased_and_unverified(self) -> None:
+    def test_checklist_uses_explicit_verification_tasks_for_shipped_unreleased_and_unverified(self) -> None:
         ctx = audit.AuditContext(
             repo="Muneer320/klicky",
             default_branch="master",
@@ -240,10 +310,10 @@ class DocsDriftAuditTests(unittest.TestCase):
             pre_baseline=True,
         )
         body = audit.build_audit_body(ctx, repo_root=Path(__file__).resolve().parent.parent)
-        self.assertIn("Shipped in `v0.9.0`", body)
-        self.assertIn("Unreleased / source-only on `master`", body)
-        self.assertIn("Unverified platform claims", body)
-        self.assertIn("Diverges from `v0.9.0`", body)
+        self.assertIn("- [ ] **Shipped in `v0.9.0` (`111111222222`):**", body)
+        self.assertIn("- [ ] **Unreleased / source-only on `master` (`abcdef123456`):**", body)
+        self.assertIn("- [ ] **Unverified platform claims:**", body)
+        self.assertIn("Differs from `v0.9.0`", body)
 
     def test_publish_creates_single_bounded_issue_when_none_open(self) -> None:
         client = FakeAuditClient()
@@ -252,6 +322,7 @@ class DocsDriftAuditTests(unittest.TestCase):
             publish=True,
             pre_baseline_override=None,
             audit_date="2026-12-30",
+            reviewed_revision="abcdef1234567890",
         )
         self.assertEqual(code, 0)
         self.assertIn("Created audit issue #901", msg)
@@ -280,6 +351,7 @@ class DocsDriftAuditTests(unittest.TestCase):
             publish=True,
             pre_baseline_override=None,
             audit_date="2026-12-30",
+            reviewed_revision="abcdef1234567890",
         )
         self.assertEqual(code, 0)
         self.assertEqual(client.closed_issues, [901])
@@ -296,6 +368,7 @@ class DocsDriftAuditTests(unittest.TestCase):
         self.assertIn("issues: write", wf_text)
         self.assertIn("persist-credentials: false", wf_text)
         self.assertIn("github.event.repository.default_branch", wf_text)
+        self.assertIn("--expected-sha", wf_text)
 
 
 if __name__ == "__main__":
