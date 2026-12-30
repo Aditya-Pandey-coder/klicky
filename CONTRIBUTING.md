@@ -108,13 +108,16 @@ find available work and check its current status. Keep discussion on the origina
 issue or pull request and link related work to avoid duplicates. Submit pull
 requests to this repository using the workflow above.
 
-## Documentation drift audit
 
-The manual [documentation drift audit workflow](.github/workflows/docs-drift-audit.yml) checks documentation surfaces against the latest stable release tag and default-branch revision. Its monthly schedule stays disabled until issue `#219` baseline reconciliation closes, so runs opened before `#219` closes are marked `[Pre-baseline]`.
+### Documentation drift audit
 
-The workflow runs on `workflow_dispatch` with `contents: read` and `issues: write` permissions, checks out the default branch with `persist-credentials: false`, and never modifies documentation or wiki pages automatically. It paginates open `documentation` issues and skips issue creation when an open issue already contains `<!-- docs-drift-audit -->` or when the repository is archived.
+The documentation drift and release-alignment audit workflow (`.github/workflows/docs-drift-audit.yml` and `scripts/docs_drift_audit.py`) runs on manual `workflow_dispatch` only until baseline reconciliation (`#219`) closes. It generates a single bounded triage checklist issue rather than editing documentation or Wiki pages automatically.
 
-Run `python3 -B -m unittest scripts/test_docs_drift_audit.py` for offline tests, or `python3 -B scripts/docs_drift_audit.py --sample` to preview the sample checklist locally without creating a GitHub issue.
+- **Scope:** Generates a structured checklist covering `README.md`, `docs/CONFIGURATION.md`, `docs/INSTALLATION.md`, `docs/WINDOWS.md`, `docs/TROUBLESHOOTING.md`, `docs/WEBSITE.md`, `CHANGELOG.md`, and external field-guide links against the latest stable release tag and `master` commit SHA.
+- **Deduplication and safety:** Searches all open issues across paginated responses for the hidden `<!-- docs-drift-audit -->` marker from trusted audit authors (so renamed or relabeled audit issues do not create duplicates), skips archived repositories, derives pre-baseline vs post-baseline status from `#219`, and fails closed on GitHub API errors.
+- **Verification:** Run `$env:PYTHONUTF8 = '1'; python -B -m unittest scripts/test_docs_drift_audit.py` and `python -B scripts/docs_drift_audit.py --sample` before editing the workflow or audit script.
+
+
 
 
 ## Development setup

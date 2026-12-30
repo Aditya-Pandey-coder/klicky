@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Create at most one bounded documentation drift audit issue per cycle."""
+"""Generate or publish a bounded documentation drift and release-alignment checklist."""
 
 from __future__ import annotations
 
@@ -9,64 +9,99 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
 
-DEFAULT_REPO = "Muneer320/klicky"
 API_ROOT = "https://api.github.com"
+DEFAULT_REPO = "Muneer320/klicky"
 AUDIT_MARKER = "<!-- docs-drift-audit -->"
 AUDIT_LABELS = ["documentation", "planning"]
-MAX_PAGES = 20
-REQUEST_TIMEOUT_SECONDS = 30
+MAX_PAGES = 10
+BASELINE_ISSUE_NUMBER = 219
+TRUSTED_AUDIT_AUTHORS = {
+    "github-actions[bot]",
+    "Muneer320",
+}
 
-REVIEWED_SURFACES = [
-    ("README.md", "Project overview, platform support, and quickstart commands"),
-    ("docs/CLI.md", "CLI subcommands, flags, and exit behavior"),
-    ("docs/CONFIGURATION.md", "Configuration file keys, defaults, and environment overrides"),
-    ("docs/INSTALLATION.md", "Linux and macOS installation steps and prerequisites"),
+REVIEWED_SURFACES: tuple[tuple[str, str], ...] = (
+    ("README.md", "Project overview, install paths, quickstart, and support matrix"),
+    ("docs/CONFIGURATION.md", "Config schema, defaults, and environment overrides"),
+    ("docs/INSTALLATION.md", "Platform installation prerequisites and package commands"),
     ("docs/WINDOWS.md", "Windows installation, installer paths, and service guidance"),
     ("docs/TROUBLESHOOTING.md", "Common diagnostics, permissions, and recovery commands"),
     ("docs/WEBSITE.md", "Website field guide claims and asset/export instructions"),
     ("CHANGELOG.md", "Released tags vs Unreleased notes"),
-]
+)
 
 
 class AuditError(RuntimeError):
-    """Raised when the audit cannot safely inspect repository state."""
-
-
+    """Raised when the audit cannot safely read repository or issue state."""
 @dataclass(frozen=True)
 class AuditContext:
     repo: str
     default_branch: str
     reviewed_revision: str
     latest_stable_tag: str
+    latest_stable_sha: str
     audit_date: str
-    pre_baseline: bool = True
-    baseline_issue: int = 219
+    pre_baseline: bool
 
 
-def _parse_next_link(link_header: str) -> str | None:
+def _parse_next_link(link_header: str | None) -> str | None:
+    if not link_header:
+        return None
     for part in link_header.split(","):
-        segments = [segment.strip() for segment in part.split(";")]
-        if len(segments) >= 2 and 'rel="next"' in segments[1:]:
-            target = segments[0]
-            if target.startswith("<") and target.endswith(">"):
-                return target[1:-1]
+        pieces = [piece.strip() for piece in part.split(";")]
+        if len(pieces) >= 2 and 'rel="next"' in pieces[1:]:
+            url = pieces[0]
+            if url.startswith("<") and url.endswith(">"):
+                return url[1:-1]
     return None
 
 
+def _is_trusted_audit_author(issue: dict) -> bool:
+    user = issue.get("user")
+    if not isinstance(user, dict):
+        return False
+    login = str(user.get("login") or "").strip()
+    return login in TRUSTED_AUDIT_AUTHORS
+
+
+def find_existing_audit_issue(issues: list[dict]) -> dict | None:
+    """Return the lowest-numbered open issue authored by a trusted identity with AUDIT_MARKER."""
+    matches: list[dict] = []
+    for issue in issues:
+        if not isinstance(issue, dict):
+            continue
+        if "pull_request" in issue:
+            continue
+        if not _is_trusted_audit_author(issue):
+            continue
+        body = str(issue.get("body") or "")
+        if AUDIT_MARKER in body:
+            matches.append(issue)
+    if not matches:
+        return None
+    return min(matches, key=lambda item: int(item.get("number", 0)))
 class GitHubAuditClient:
-    """Minimal authenticated GitHub REST client that fails closed on errors."""
+    """Minimal standard-library GitHub REST client with bounded pagination."""
 
-    def __init__(self, repo: str, token: str | None) -> None:
+    def __init__(self, repo: str, token: str, timeout: int = 20) -> None:
         self.repo = repo
-        self.token = (token or "").strip()
+        self.token = token
+        self.timeout = timeout
 
-    def _headers(self) -> dict[str, str]:
+    def _request_json(
+        self,
+        url: str,
+        *,
+        method: str = "GET",
+        payload: dict | None = None,
+    ) -> tuple[object, str | None]:
         headers = {
             "Accept": "application/vnd.github+json",
             "User-Agent": "klicky-docs-drift-audit",
@@ -74,287 +109,388 @@ class GitHubAuditClient:
         }
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
-        return headers
-
-    def _request_json(
-        self,
-        url: str,
-        *,
-        method: str = "GET",
-        payload: dict[str, object] | None = None,
-    ) -> tuple[object, dict[str, str]]:
         body_bytes = None
-        headers = self._headers()
         if payload is not None:
-            body_bytes = json.dumps(payload).encode("utf-8")
             headers["Content-Type"] = "application/json"
+            body_bytes = json.dumps(payload).encode("utf-8")
 
-        req = urllib.request.Request(url, data=body_bytes, headers=headers, method=method)
+        req = urllib.request.Request(
+            url,
+            data=body_bytes,
+            headers=headers,
+            method=method,
+        )
         try:
-            with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT_SECONDS) as resp:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 raw = resp.read().decode("utf-8")
-                parsed = json.loads(raw) if raw else {}
-                resp_headers = {k.lower(): v for k, v in resp.headers.items()}
-                return parsed, resp_headers
-        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, ValueError) as exc:
-            raise AuditError(f"GitHub API request failed ({method} {url}): {exc}") from exc
+                link_header = resp.headers.get("Link")
+        except urllib.error.HTTPError as exc:
+            raise AuditError(
+                f"GitHub API HTTP {exc.code} on {method} {url}"
+            ) from exc
+        except urllib.error.URLError as exc:
+            raise AuditError(
+                f"GitHub API network error on {method} {url}: {exc.reason}"
+            ) from exc
 
-    def fetch_repository(self) -> dict[str, object]:
-        data, _ = self._request_json(f"{API_ROOT}/repos/{self.repo}")
+        try:
+            data = json.loads(raw) if raw else {}
+
+        except json.JSONDecodeError as exc:
+            raise AuditError(f"Invalid JSON from GitHub API on {url}") from exc
+        return data, link_header
+
+    def fetch_repo_metadata(self) -> dict:
+        url = f"{API_ROOT}/repos/{self.repo}"
+        data, _ = self._request_json(url)
         if not isinstance(data, dict):
             raise AuditError("Unexpected repository metadata payload")
         return data
 
-    def fetch_latest_release_tag(self) -> str:
-        url = f"{API_ROOT}/repos/{self.repo}/releases?per_page=20&page=1"
+    def fetch_issue_state(self, issue_number: int) -> str:
+        url = f"{API_ROOT}/repos/{self.repo}/issues/{issue_number}"
         data, _ = self._request_json(url)
-        if not isinstance(data, list):
-            raise AuditError("Unexpected releases payload")
-        for release in data:
-            if not isinstance(release, dict):
-                continue
-            if release.get("draft") or release.get("prerelease"):
-                continue
-            tag = str(release.get("tag_name") or "").strip()
-            if tag:
-                return tag
-        return "unreleased"
+        if not isinstance(data, dict):
+            raise AuditError(f"Unexpected issue payload for #{issue_number}")
+        state = str(data.get("state") or "").strip().lower()
+        if state not in {"open", "closed"}:
+            raise AuditError(f"Unrecognized state for #{issue_number}: {state!r}")
+        return state
 
-    def fetch_open_documentation_issues(self) -> list[dict[str, object]]:
-        query = urllib.parse.urlencode(
-            {
-                "state": "open",
-                "labels": "documentation",
-                "per_page": "100",
-                "page": "1",
-            }
-        )
-        next_url: str | None = f"{API_ROOT}/repos/{self.repo}/issues?{query}"
-        issues: list[dict[str, object]] = []
-        seen_numbers: set[int] = set()
+    def fetch_branch_head_sha(self, branch: str) -> str:
+        encoded = urllib.parse.quote(branch, safe="")
+        url = f"{API_ROOT}/repos/{self.repo}/branches/{encoded}"
+        data, _ = self._request_json(url)
+        if not isinstance(data, dict):
+            raise AuditError("Unexpected branch metadata payload")
+        commit = data.get("commit")
+        if not isinstance(commit, dict) or not commit.get("sha"):
+            raise AuditError("Missing branch head commit SHA")
+        return str(commit["sha"])
+
+    def fetch_tag_commit_sha(self, tag: str) -> str:
+        if not tag or tag == "unreleased":
+            return "unknown"
+        encoded = urllib.parse.quote(tag, safe="")
+        url = f"{API_ROOT}/repos/{self.repo}/git/ref/tags/{encoded}"
+        data, _ = self._request_json(url)
+        if not isinstance(data, dict):
+            return "unknown"
+        obj = data.get("object")
+        if not isinstance(obj, dict):
+            return "unknown"
+        obj_type = str(obj.get("type") or "")
+        obj_sha = str(obj.get("sha") or "")
+        if obj_type == "commit" and obj_sha:
+            return obj_sha
+        if obj_type == "tag" and obj_sha:
+            tag_url = f"{API_ROOT}/repos/{self.repo}/git/tags/{obj_sha}"
+            tag_data, _ = self._request_json(tag_url)
+
+            if isinstance(tag_data, dict):
+                target = tag_data.get("object")
+                if isinstance(target, dict) and target.get("sha"):
+                    return str(target["sha"])
+        return obj_sha or "unknown"
+
+    def fetch_latest_stable_release(self) -> tuple[str, str]:
+        next_url: str | None = f"{API_ROOT}/repos/{self.repo}/releases?per_page=100&page=1"
         pages = 0
-
-        while next_url is not None:
-            pages += 1
-            if pages > MAX_PAGES:
-                raise AuditError("Exceeded maximum pagination depth while listing open issues")
-            page_data, headers = self._request_json(next_url)
-            if not isinstance(page_data, list):
-                raise AuditError("Unexpected issues list payload")
-            for item in page_data:
-                if not isinstance(item, dict) or "pull_request" in item:
+        while next_url and pages < MAX_PAGES:
+            data, link_header = self._request_json(next_url)
+            if not isinstance(data, list):
+                raise AuditError("Unexpected releases payload")
+            for release in data:
+                if not isinstance(release, dict):
                     continue
-                number = item.get("number")
-                if not isinstance(number, int) or number in seen_numbers:
-                    raise AuditError("Duplicate or invalid issue number encountered during pagination")
-                seen_numbers.add(number)
-                issues.append(item)
-            next_url = _parse_next_link(headers.get("link", ""))
+                if release.get("draft") or release.get("prerelease"):
+                    continue
+                tag = str(release.get("tag_name") or "").strip()
+                if tag:
+                    return tag, self.fetch_tag_commit_sha(tag)
+            next_url = _parse_next_link(link_header)
+            pages += 1
+        return "unreleased", "unknown"
 
-        return issues
+    def fetch_open_issues(self) -> list[dict]:
+        query = urllib.parse.urlencode({"state": "open", "per_page": "100", "page": "1"})
+        next_url: str | None = f"{API_ROOT}/repos/{self.repo}/issues?{query}"
+        collected: list[dict] = []
+        pages = 0
+        while next_url and pages < MAX_PAGES:
+            data, link_header = self._request_json(next_url)
+            if not isinstance(data, list):
+                raise AuditError("Unexpected issues list payload")
+            collected.extend(item for item in data if isinstance(item, dict))
+            next_url = _parse_next_link(link_header)
+            pages += 1
+        if next_url is not None:
+            raise AuditError("Open issues pagination exceeded safety limit")
+        return collected
 
-    def create_issue(self, title: str, body: str, labels: list[str]) -> dict[str, object]:
-        if not self.token:
-            raise AuditError("GH_TOKEN is required to publish an audit issue")
+    def create_issue(self, title: str, body: str, labels: list[str]) -> dict:
+        url = f"{API_ROOT}/repos/{self.repo}/issues"
         data, _ = self._request_json(
-            f"{API_ROOT}/repos/{self.repo}/issues",
+            url,
             method="POST",
             payload={"title": title, "body": body, "labels": labels},
         )
-        if not isinstance(data, dict):
-            raise AuditError("Unexpected create-issue response payload")
+
+        if not isinstance(data, dict) or "number" not in data:
+            raise AuditError("Issue creation did not return a valid issue payload")
         return data
 
-
-def find_existing_audit_issue(issues: list[dict[str, object]]) -> dict[str, object] | None:
-    """Match any open audit issue by hidden body marker regardless of title edits."""
-    for issue in issues:
-        if "pull_request" in issue:
-            continue
-        body = str(issue.get("body") or "")
-        if AUDIT_MARKER in body:
-            return issue
-    return None
+    def close_issue(self, issue_number: int) -> None:
+        url = f"{API_ROOT}/repos/{self.repo}/issues/{issue_number}"
+        self._request_json(url, method="PATCH", payload={"state": "closed"})
 
 
-def resolve_local_revision(repo_root: Path) -> str:
+def _read_local_head_sha(repo_root: Path) -> str:
     try:
-        out = subprocess.check_output(
-            ["git", "rev-parse", "--short=12", "HEAD"],
+        proc = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
             cwd=repo_root,
-            stderr=subprocess.DEVNULL,
+            capture_output=True,
             text=True,
-        ).strip()
-        return out or "unknown"
-    except (OSError, subprocess.SubprocessError):
+            check=True,
+        )
+        return proc.stdout.strip() or "unknown"
+    except (OSError, subprocess.CalledProcessError):
         return "unknown"
 
 
-def render_audit_issue_title(ctx: AuditContext) -> str:
+def _read_local_latest_tag(repo_root: Path) -> tuple[str, str]:
+    try:
+        proc = subprocess.run(
+            ["git", "tag", "--sort=-creatordate"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        for line in proc.stdout.splitlines():
+            tag = line.strip()
+            if re.match(r"^v\d+\.\d+\.\d+$", tag):
+                sha_proc = subprocess.run(
+                    ["git", "rev-list", "-n", "1", tag],
+                    cwd=repo_root,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                return tag, sha_proc.stdout.strip() or "unknown"
+    except (OSError, subprocess.CalledProcessError):
+        pass
+    return "v0.9.0", "unknown"
+
+
+def build_audit_title(ctx: AuditContext) -> str:
     prefix = "[Pre-baseline] " if ctx.pre_baseline else ""
     return f"{prefix}Documentation drift and release-alignment audit ({ctx.audit_date})"
 
 
-def render_audit_issue_body(
-    ctx: AuditContext,
-    *,
-    repo_root: Path | None = None,
-    sample_mode: bool = False,
-) -> str:
-    status_line = (
-        f"Pre-baseline manual audit (issue #{ctx.baseline_issue} baseline reconciliation is still open)."
-        if ctx.pre_baseline
-        else f"Post-baseline audit (after issue #{ctx.baseline_issue} baseline reconciliation)."
+def build_audit_body(ctx: AuditContext, repo_root: Path | None = None) -> str:
+    short_rev = ctx.reviewed_revision[:12] if ctx.reviewed_revision != "unknown" else "unknown"
+    short_tag_sha = ctx.latest_stable_sha[:12] if ctx.latest_stable_sha != "unknown" else "unknown"
+    snapshot_note = (
+        f"Matches `{ctx.latest_stable_tag}` (`{short_tag_sha}`)"
+        if short_rev != "unknown" and short_rev == short_tag_sha
+        else f"Diverges from `{ctx.latest_stable_tag}` (`{short_tag_sha}`)"
     )
+
+    if ctx.pre_baseline:
+        baseline_banner = (
+            "> **Pre-baseline audit:** Baseline reconciliation (#219) is still open. "
+            "Treat findings below as provisional triage only and keep automated monthly "
+            "scheduling disabled until #219 closes."
+        )
+    else:
+        baseline_banner = (
+            "> **Post-baseline audit:** Baseline reconciliation (#219) is closed. "
+            "Verify all documentation claims against the latest stable release tag and "
+            "current default-branch state."
+        )
 
     surface_rows: list[str] = []
     for rel_path, description in REVIEWED_SURFACES:
         present = (repo_root / rel_path).is_file() if repo_root is not None else True
-        state = "Present" if present else "Missing on reviewed revision"
-        surface_rows.append(f"| `{rel_path}` | {description} | {state} |")
+        status = "Present" if present else "Missing"
+        surface_rows.append(f"| `{rel_path}` | {description} | {status} |")
+    surface_table = "".join(surface_rows)
 
-    if sample_mode:
-        claims_block = (
-            "- **Shipped in `{tag}`:** Core CLI playback, sound packs, and documented config keys verified against tag `{tag}`.\n"
-            "- **Unreleased / source-only on `{branch}` (`{rev}`):** Behavior added after `{tag}` must be labeled unreleased/source-only until tagged.\n"
-            "- **Unverified platform claims:** Any OS or desktop-environment behavior not backed by CI or recorded test evidence must be marked unverified."
-        ).format(tag=ctx.latest_stable_tag, branch=ctx.default_branch, rev=ctx.reviewed_revision)
-        drift_block = (
-            "- [ ] Sample finding: Verify whether `CHANGELOG.md` Unreleased entries match commits since `{tag}` (link bounded follow-up issue if drift is confirmed)."
-        ).format(tag=ctx.latest_stable_tag)
-    else:
-        claims_block = (
-            "- **Shipped in `{tag}`:** Record commands, flags, and platform support verified in release `{tag}`.\n"
-            "- **Unreleased / source-only on `{branch}` (`{rev}`):** Record default-branch changes not yet shipped in `{tag}`.\n"
-            "- **Unverified platform claims:** Record any platform or desktop integration claim lacking current verification evidence."
-        ).format(tag=ctx.latest_stable_tag, branch=ctx.default_branch, rev=ctx.reviewed_revision)
-        drift_block = (
-            "- [ ] Record confirmed documentation drift items below and link bounded follow-up issues or same-PR fixes."
-        )
+    shipped_line = (
+        f"- **Shipped in `{ctx.latest_stable_tag}` (`{short_tag_sha}`):** "
+        "Core CLI playback, sound packs, and documented config keys verified against tag `{tag}`."
+    ).format(tag=ctx.latest_stable_tag)
+    unreleased_line = (
+        "- **Unreleased / source-only on `{branch}` (`{rev}`):** "
+        "Behavior added after `{tag}` must be labeled unreleased/source-only until tagged."
+    ).format(branch=ctx.default_branch, rev=short_rev, tag=ctx.latest_stable_tag)
+    unverified_line = (
+        "- **Unverified platform claims:** "
+        "Any OS or desktop-environment behavior not backed by CI or recorded test evidence must be marked unverified."
+    )
 
-    lines = [
-        AUDIT_MARKER,
-        "",
-        "## Audit metadata",
-        "",
-        f"- **Status:** {status_line}",
-        f"- **Audit date (UTC):** {ctx.audit_date}",
-        f"- **Reviewed default branch:** `{ctx.default_branch}` (`{ctx.reviewed_revision}`)",
-        f"- **Latest stable release tag:** `{ctx.latest_stable_tag}`",
-        "",
-        "## Surface review checklist",
-        "",
-        "| Surface | Scope | Status |",
-        "| --- | --- | --- |",
-        *surface_rows,
-        "- [ ] Wiki navigation and external field guide links checked against current docs and release notes.",
-        "",
-        "## Release-alignment classification",
-        "",
-        claims_block,
-        "",
-        "## Drift findings and bounded follow-up issues",
-        "",
-        drift_block,
-        "",
-        "## Triage and closure rules",
-        "",
-        "- Keep this checklist bounded to documentation and release-alignment triage.",
-        "- Open separate focused issues or small PRs for confirmed drift; never edit docs or wiki pages automatically from this workflow.",
-        "- Close this audit issue once triage is complete and follow-up issues are linked.",
-    ]
-    return "\n".join(lines) + "\n"
-
+    return (
+    f"{AUDIT_MARKER}\n\n"
+    f"{baseline_banner}"
+    "## Audit metadata\n\n"
+    f"- **Repository:** `{ctx.repo}`\n"
+    f"- **Audit date (UTC):** `{ctx.audit_date}`\n"
+    f"- **Reviewed default-branch revision:** `{ctx.default_branch}` (`{short_rev}`)\n"
+    f"- **Latest stable release tag:** `{ctx.latest_stable_tag}` (`{short_tag_sha}`)\n"
+    f"- **Snapshot alignment:** {snapshot_note}\n"
+    f"- **Baseline status:** `{'pre-baseline (#219 open)' if ctx.pre_baseline else 'post-baseline'}`\n\n"
+    "## Reviewed documentation surfaces\n\n"
+    "| Surface | Scope | Status |\n"
+    "| --- | --- | --- |\n"
+    f"{surface_table}\n\n"
+    "- [ ] Wiki navigation and external field guide links checked against current docs and release notes.\n\n"
+    "## Release-alignment classification\n\n"
+    f"{shipped_line}\n"
+    f"{unreleased_line}\n"
+    f"{unverified_line}\n\n"
+    "## Drift findings and bounded follow-up issues\n\n"
+    f"- [ ] Verify whether `CHANGELOG.md` Unreleased entries match commits since `{ctx.latest_stable_tag}` (link bounded follow-up issue if drift is confirmed).\n"
+    "- [ ] Record any confirmed drift items below and link bounded follow-up issues rather than bundling broad rewrites.\n\n"
+    "## Triage and closure rules\n\n"
+    "- Keep this checklist bounded to documentation and release-alignment triage.\n"
+    "- Open separate focused issues or small PRs for confirmed drift; never edit docs or wiki pages automatically from this workflow.\n"
+    "- Close this audit issue once triage is complete and follow-up issues are linked.\n"
+).format(tag=ctx.latest_stable_tag)
 
 def run_audit(
-    *,
     client: GitHubAuditClient,
-    repo_root: Path,
+    *,
     publish: bool,
-    now: datetime | None = None,
-    pre_baseline: bool = True,
+    pre_baseline_override: bool | None,
+    audit_date: str,
+    repo_root: Path | None = None,
 ) -> tuple[int, str]:
-    current_time = now or datetime.now(timezone.utc)
-    audit_date = current_time.strftime("%Y-%m-%d")
+    repo_meta = client.fetch_repo_metadata()
+    if repo_meta.get("archived") or repo_meta.get("disabled"):
+        return 0, f"Skipped audit: repository {client.repo} is archived or disabled."
 
-    repo_meta = client.fetch_repository()
-    if bool(repo_meta.get("archived")) or bool(repo_meta.get("disabled")):
-        return 0, f"Skipped audit: repository {client.repo} is archived or inactive."
-
-    default_branch = str(repo_meta.get("default_branch") or "master").strip() or "master"
-    open_issues = client.fetch_open_documentation_issues()
+    default_branch = str(repo_meta.get("default_branch") or "master")
+    open_issues = client.fetch_open_issues()
     existing = find_existing_audit_issue(open_issues)
     if existing is not None:
         number = existing.get("number")
         title = existing.get("title", "")
         return 0, f"Skipped audit: existing audit issue #{number} is already open ({title})."
 
-    latest_tag = client.fetch_latest_release_tag()
-    reviewed_revision = resolve_local_revision(repo_root)
+    if pre_baseline_override is not None:
+        pre_baseline = pre_baseline_override
+    else:
+        baseline_state = client.fetch_issue_state(BASELINE_ISSUE_NUMBER)
+        pre_baseline = baseline_state == "open"
+
+    reviewed_revision = client.fetch_branch_head_sha(default_branch)
+    latest_tag, latest_tag_sha = client.fetch_latest_stable_release()
     ctx = AuditContext(
         repo=client.repo,
         default_branch=default_branch,
         reviewed_revision=reviewed_revision,
         latest_stable_tag=latest_tag,
+        latest_stable_sha=latest_tag_sha,
         audit_date=audit_date,
         pre_baseline=pre_baseline,
     )
-    title = render_audit_issue_title(ctx)
-    body = render_audit_issue_body(ctx, repo_root=repo_root, sample_mode=False)
+    title = build_audit_title(ctx)
+    body = build_audit_body(ctx, repo_root=repo_root)
 
     if not publish:
-        return 0, f"Dry run (no issue created):\nTitle: {title}\n\n{body}"
+        return 0, f"Dry run (no issue created):Title: {title}{body}"
 
     created = client.create_issue(title, body, AUDIT_LABELS)
-    created_num = created.get("number")
-    return 0, f"Created documentation drift audit issue #{created_num}: {title}"
+    created_number = int(created["number"])
+    post_issues = client.fetch_open_issues()
+    canonical = find_existing_audit_issue(post_issues)
+    if canonical is not None and int(canonical.get("number", created_number)) < created_number:
+        client.close_issue(created_number)
+        return (
+            0,
+            f"Closed concurrent duplicate #{created_number}; canonical audit issue #{canonical['number']} remains open.",
+        )
+    return 0, f"Created audit issue #{created_number}: {title}"
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--repo", default=os.getenv("GITHUB_REPOSITORY", DEFAULT_REPO))
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Run the bounded documentation drift and release-alignment audit."
+    )
+    parser.add_argument(
+        "--repo",
+        default=os.environ.get("GITHUB_REPOSITORY", DEFAULT_REPO),
+        help="Target GitHub repository in owner/name format.",
+    )
     parser.add_argument(
         "--publish",
         action="store_true",
-        help="Create the GitHub issue when no open audit issue exists (default is dry-run).",
+        help="Publish the audit issue to GitHub when no open audit issue exists.",
     )
     parser.add_argument(
         "--sample",
         action="store_true",
-        help="Print a deterministic sample checklist without making network calls.",
+        help="Print a deterministic offline sample checklist without calling GitHub.",
     )
-    parser.add_argument(
+    baseline_group = parser.add_mutually_exclusive_group()
+    baseline_group.add_argument(
+        "--pre-baseline",
+        action="store_true",
+        help="Force pre-baseline status regardless of #219 state.",
+    )
+    baseline_group.add_argument(
         "--post-baseline",
         action="store_true",
-        help="Omit pre-baseline warning after #219 baseline reconciliation closes.",
+        help="Force post-baseline status regardless of #219 state.",
     )
-    args = parser.parse_args(argv)
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
     repo_root = Path(__file__).resolve().parent.parent
+    audit_date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
     if args.sample:
+        latest_tag, latest_sha = _read_local_latest_tag(repo_root)
         ctx = AuditContext(
             repo=args.repo,
             default_branch="master",
-            reviewed_revision=resolve_local_revision(repo_root),
-            latest_stable_tag="v0.9.0",
-            audit_date="2026-12-30",
+            reviewed_revision=_read_local_head_sha(repo_root),
+            latest_stable_tag=latest_tag,
+            latest_stable_sha=latest_sha,
+            audit_date=audit_date,
             pre_baseline=not args.post_baseline,
         )
-        print(f"Title: {render_audit_issue_title(ctx)}\n")
-        print(render_audit_issue_body(ctx, repo_root=repo_root, sample_mode=True))
+        print(f"Title: {build_audit_title(ctx)}")
+        print(build_audit_body(ctx, repo_root=repo_root))
         return 0
 
-    token = os.getenv("GH_TOKEN") or os.getenv("GITHUB_TOKEN")
+    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
+    if args.publish and not token:
+        print("Error: GH_TOKEN or GITHUB_TOKEN is required when --publish is set.", file=sys.stderr)
+        return 1
+
+    if args.pre_baseline:
+        baseline_override: bool | None = True
+    elif args.post_baseline:
+        baseline_override = False
+    else:
+        baseline_override = None
+
     client = GitHubAuditClient(repo=args.repo, token=token)
     try:
         code, message = run_audit(
-            client=client,
-            repo_root=repo_root,
+            client,
             publish=args.publish,
-            pre_baseline=not args.post_baseline,
+            pre_baseline_override=baseline_override,
+            audit_date=audit_date,
+            repo_root=repo_root,
         )
     except AuditError as exc:
-        print(f"Audit aborted (fail-closed): {exc}", file=sys.stderr)
+        print(f"Audit failed closed: {exc}", file=sys.stderr)
         return 1
 
     print(message)

@@ -1,167 +1,302 @@
 #!/usr/bin/env python3
-"""Offline unit tests for scripts/docs_drift_audit.py."""
+"""Offline unit tests for scripts/docs_drift_audit.py and workflow policy."""
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
 from pathlib import Path
 import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-
 import docs_drift_audit as audit  # noqa: E402
 
 
 class FakeAuditClient(audit.GitHubAuditClient):
-    """Deterministic non-publishing test double for GitHub API calls."""
+    """Deterministic offline test double with zero network access."""
 
     def __init__(
         self,
         *,
-        repo_meta: dict[str, object] | None = None,
-        open_issues: list[dict[str, object]] | None = None,
-        latest_tag: str = "v0.9.0",
+        archived: bool = False,
+        baseline_state: str = "open",
+        open_issues_pages: list[list[dict]] | None = None,
+        releases_pages: list[list[dict]] | None = None,
         fail_on: str | None = None,
     ) -> None:
-        super().__init__(repo="Muneer320/klicky", token="fake-token")
-        self.repo_meta = repo_meta or {"default_branch": "master", "archived": False}
-        self.open_issues = open_issues or []
-        self.latest_tag = latest_tag
+        super().__init__(repo="Muneer320/klicky", token="")
+        self.archived = archived
+        self.baseline_state = baseline_state
+        self.open_issues_pages = open_issues_pages or [[]]
+        self.releases_pages = releases_pages or [[{"tag_name": "v0.9.0", "prerelease": False}]]
         self.fail_on = fail_on
-        self.created_issues: list[dict[str, object]] = []
+        self.created_issues: list[dict] = []
+        self.closed_issues: list[int] = []
+        self.calls: list[str] = []
 
-    def fetch_repository(self) -> dict[str, object]:
-        if self.fail_on == "repo":
-            raise audit.AuditError("simulated repository API outage")
-        return self.repo_meta
+    def _request_json(
+        self,
+        url: str,
+        *,
+        method: str = "GET",
+        payload: dict | None = None,
+    ) -> tuple[object, str | None]:
+        self.calls.append(f"{method} {url}")
+        if self.fail_on == "repo" and url.endswith("/repos/Muneer320/klicky"):
+            raise audit.AuditError("Simulated repo metadata failure")
+        if self.fail_on == "issues" and "/issues?" in url:
+            raise audit.AuditError("Simulated issues pagination failure")
+        if self.fail_on == "baseline" and url.endswith("/issues/219"):
+            raise audit.AuditError("Simulated baseline issue lookup failure")
+        if self.fail_on == "releases" and "/releases?" in url:
+            raise audit.AuditError("Simulated releases failure")
+        if self.fail_on == "create" and method == "POST":
+            raise audit.AuditError("Simulated issue creation failure")
 
-    def fetch_open_documentation_issues(self) -> list[dict[str, object]]:
-        if self.fail_on == "issues":
-            raise audit.AuditError("simulated issues pagination outage")
-        return self.open_issues
-
-    def fetch_latest_release_tag(self) -> str:
-        if self.fail_on == "releases":
-            raise audit.AuditError("simulated releases API outage")
-        return self.latest_tag
-
-    def create_issue(self, title: str, body: str, labels: list[str]) -> dict[str, object]:
-        if self.fail_on == "create":
-            raise audit.AuditError("simulated create-issue outage")
-        record = {"number": 999, "title": title, "body": body, "labels": labels}
-        self.created_issues.append(record)
-        return record
+        if url.endswith("/repos/Muneer320/klicky"):
+            return {"default_branch": "master", "archived": self.archived, "disabled": False}, None
+        if url.endswith("/issues/219"):
+            return {"number": 219, "state": self.baseline_state}, None
+        if url.endswith("/branches/master"):
+            return {"commit": {"sha": "abcdef1234567890"}}, None
+        if "/git/ref/tags/" in url:
+            return {"object": {"type": "commit", "sha": "1111112222223333"}}, None
+        if "/releases?" in url:
+            query_tokens = url.rsplit("?", 1)[-1].split("&")
+            page_idx = 0
+            for token in query_tokens:
+                if token.startswith("page="):
+                    page_idx = max(0, int(token.split("=", 1)[1]) - 1)
+            page_items = (
+                self.releases_pages[page_idx]
+                if page_idx < len(self.releases_pages)
+                else []
+            )
+            next_link = (
+                f'<https://api.github.com/repos/Muneer320/klicky/releases?per_page=100&page={page_idx + 2}>; rel="next"'
+                if page_idx + 1 < len(self.releases_pages)
+                else None
+            )
+            return page_items, next_link
+        if "/issues?" in url and method == "GET":
+            query_tokens = url.rsplit("?", 1)[-1].split("&")
+            page_idx = 0
+            for token in query_tokens:
+                if token.startswith("page="):
+                    page_idx = max(0, int(token.split("=", 1)[1]) - 1)
+            page_items = (
+                self.open_issues_pages[page_idx]
+                if page_idx < len(self.open_issues_pages)
+                else []
+            )
+            next_link = (
+                f'<https://api.github.com/repos/Muneer320/klicky/issues?state=open&per_page=100&page={page_idx + 2}>; rel="next"'
+                if page_idx + 1 < len(self.open_issues_pages)
+                else None
+            )
+            return page_items, next_link
+        if method == "POST" and url.endswith("/issues"):
+            assert payload is not None
+            created = {
+                "number": 901,
+                "title": payload["title"],
+                "body": payload["body"],
+                "labels": payload["labels"],
+                "user": {"login": "github-actions[bot]"},
+            }
+            self.created_issues.append(created)
+            self.open_issues_pages[0].append(created)
+            return created, None
+        if method == "PATCH" and "/issues/" in url:
+            num = int(url.rsplit("/", 1)[-1])
+            self.closed_issues.append(num)
+            return {"number": num, "state": "closed"}, None
+        raise AssertionError(f"Unexpected URL in FakeAuditClient: {method} {url}")
 
 
 class DocsDriftAuditTests(unittest.TestCase):
-    def setUp(self) -> None:
-        self.repo_root = Path(__file__).resolve().parent.parent
-        self.fixed_now = datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc)
+    def test_deduplicates_renamed_and_unlabeled_issue_across_pages(self) -> None:
+        client = FakeAuditClient(
+            open_issues_pages=[
 
-    def test_suppresses_duplicate_when_open_issue_was_renamed(self) -> None:
-        renamed_issue = {
-            "number": 612,
-            "title": "Maintainer renamed this monthly audit issue",
-            "body": f"Header\n{audit.AUDIT_MARKER}\nChecklist",
-        }
-        client = FakeAuditClient(open_issues=[renamed_issue])
+
+                [
+                    {
+                        "number": 10,
+                        "title": "Unrelated bug",
+                        "body": "No marker",
+                        "user": {"login": "contributor"},
+                    }
+                ],
+                [
+                    {
+                        "number": 412,
+                        "title": "Renamed: Monthly release alignment review",
+                        "body": (
+    f"Header\n"
+    f"{audit.AUDIT_MARKER}\n"
+    f"Checklist"
+),
+                        "user": {"login": "github-actions[bot]"},
+                    }
+                ],
+            ]
+                                )
         code, msg = audit.run_audit(
-            client=client,
-            repo_root=self.repo_root,
+            client,
             publish=True,
-            now=self.fixed_now,
+            pre_baseline_override=None,
+            audit_date="2026-12-30",
         )
         self.assertEqual(code, 0)
-        self.assertIn("#612", msg)
+        self.assertIn("#412", msg)
         self.assertEqual(client.created_issues, [])
 
-    def test_pagination_collects_multiple_pages_and_detects_marker_on_page_two(self) -> None:
-        class PaginatedClient(audit.GitHubAuditClient):
-            def __init__(self) -> None:
-                super().__init__(repo="Muneer320/klicky", token="fake")
-                self.calls: list[str] = []
-
-            def _request_json(self, url: str, *, method: str = "GET", payload=None):
-                self.calls.append(url)
-                if "page=1" in url:
-                    return (
-                        [{"number": 101, "title": "Other doc issue", "body": "no marker"}],
-                        {"link": '<https://api.github.com/repos/Muneer320/klicky/issues?page=2>; rel="next"'},
-                    )
-                return (
-                    [{"number": 202, "title": "Page 2 audit", "body": audit.AUDIT_MARKER}],
-                    {},
-                )
-
-        client = PaginatedClient()
-        issues = client.fetch_open_documentation_issues()
-        self.assertEqual([item["number"] for item in issues], [101, 202])
-        self.assertEqual(len(client.calls), 2)
-        existing = audit.find_existing_audit_issue(issues)
-        self.assertIsNotNone(existing)
-        assert existing is not None
-        self.assertEqual(existing["number"], 202)
-
-    def test_skips_archived_repository_without_creating_issue(self) -> None:
-        client = FakeAuditClient(repo_meta={"default_branch": "master", "archived": True})
+    def test_ignores_untrusted_forged_marker_issue(self) -> None:
+        client = FakeAuditClient(
+            open_issues_pages=[
+                [
+                    {
+                        "number": 77,
+                        "title": "Forged marker issue",
+                        "body": f"Spoofed\n{audit.AUDIT_MARKER}\n",
+                        "user": {"login": "random-external-user"},
+                    }
+                ]
+            ]
+        )
         code, msg = audit.run_audit(
-            client=client,
-            repo_root=self.repo_root,
+            client,
             publish=True,
-            now=self.fixed_now,
+            pre_baseline_override=None,
+            audit_date="2026-12-30",
         )
         self.assertEqual(code, 0)
-        self.assertIn("archived", msg.lower())
+        self.assertIn("Created audit issue #901", msg)
+        self.assertEqual(len(client.created_issues), 1)
+
+    def test_paginates_releases_past_prereleases_to_find_stable_tag(self) -> None:
+        client = FakeAuditClient(
+            releases_pages=[
+                [{"tag_name": "v1.0.0-rc.1", "prerelease": True, "draft": False}],
+                [{"tag_name": "v0.9.0", "prerelease": False, "draft": False}],
+            ]
+        )
+        code, msg = audit.run_audit(
+            client,
+            publish=False,
+            pre_baseline_override=None,
+            audit_date="2026-12-30",
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("`v0.9.0`", msg)
+        self.assertNotIn("`unreleased`", msg)
+
+    def test_derives_post_baseline_mode_when_issue_219_is_closed(self) -> None:
+        client = FakeAuditClient(baseline_state="closed")
+        code, msg = audit.run_audit(
+            client,
+            publish=True,
+            pre_baseline_override=None,
+            audit_date="2026-12-30",
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(len(client.created_issues), 1)
+        created = client.created_issues[0]
+        self.assertFalse(str(created["title"]).startswith("[Pre-baseline]"))
+        self.assertIn("Post-baseline audit", str(created["body"]))
+
+    def test_skips_archived_repository(self) -> None:
+        client = FakeAuditClient(archived=True)
+        code, msg = audit.run_audit(
+            client,
+            publish=True,
+            pre_baseline_override=None,
+            audit_date="2026-12-30",
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("archived", msg)
         self.assertEqual(client.created_issues, [])
 
     def test_api_failures_fail_closed_without_publishing(self) -> None:
-        for stage in ("repo", "issues", "releases"):
+        for stage in ("repo", "issues", "baseline", "releases", "create"):
             client = FakeAuditClient(fail_on=stage)
             with self.assertRaises(audit.AuditError):
                 audit.run_audit(
-                    client=client,
-                    repo_root=self.repo_root,
+                    client,
                     publish=True,
-                    now=self.fixed_now,
+                    pre_baseline_override=None,
+                    audit_date="2026-12-30",
                 )
             self.assertEqual(client.created_issues, [])
 
-    def test_sample_checklist_marks_pre_baseline_and_distinguishes_claims(self) -> None:
+    def test_sample_checklist_distinguishes_shipped_unreleased_and_unverified(self) -> None:
         ctx = audit.AuditContext(
             repo="Muneer320/klicky",
             default_branch="master",
-            reviewed_revision="abc1234def56",
+            reviewed_revision="abcdef1234567890",
             latest_stable_tag="v0.9.0",
+            latest_stable_sha="1111112222223333",
             audit_date="2026-12-30",
             pre_baseline=True,
         )
-        title = audit.render_audit_issue_title(ctx)
-        body = audit.render_audit_issue_body(ctx, repo_root=self.repo_root, sample_mode=True)
-
-        self.assertTrue(title.startswith("[Pre-baseline] "))
-        self.assertIn(audit.AUDIT_MARKER, body)
+        body = audit.build_audit_body(ctx, repo_root=Path(__file__).resolve().parent.parent)
         self.assertIn("Shipped in `v0.9.0`", body)
         self.assertIn("Unreleased / source-only on `master`", body)
         self.assertIn("Unverified platform claims", body)
-        self.assertIn("#219", body)
+        self.assertIn("Diverges from `v0.9.0`", body)
 
     def test_publish_creates_single_bounded_issue_when_none_open(self) -> None:
-        client = FakeAuditClient(open_issues=[], latest_tag="v0.9.0")
+        client = FakeAuditClient()
         code, msg = audit.run_audit(
-            client=client,
-            repo_root=self.repo_root,
+            client,
             publish=True,
-            now=self.fixed_now,
+            pre_baseline_override=None,
+            audit_date="2026-12-30",
         )
         self.assertEqual(code, 0)
-        self.assertIn("#999", msg)
+        self.assertIn("Created audit issue #901", msg)
         self.assertEqual(len(client.created_issues), 1)
         created = client.created_issues[0]
+        self.assertTrue(str(created["title"]).startswith("[Pre-baseline]"))
         self.assertEqual(created["labels"], ["documentation", "planning"])
         self.assertIn(audit.AUDIT_MARKER, str(created["body"]))
+
+    def test_concurrent_duplicate_issue_is_closed_immediately(self) -> None:
+        class RaceClient(FakeAuditClient):
+            def create_issue(self, title: str, body: str, labels: list[str]) -> dict:
+                earlier = {
+                    "number": 900,
+                    "title": title,
+                    "body": body,
+                    "labels": labels,
+                    "user": {"login": "github-actions[bot]"},
+                }
+                self.open_issues_pages[0].append(earlier)
+                return super().create_issue(title, body, labels)
+
+        client = RaceClient()
+        code, msg = audit.run_audit(
+            client,
+            publish=True,
+            pre_baseline_override=None,
+            audit_date="2026-12-30",
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(client.closed_issues, [901])
+        self.assertIn("#900", msg)
+
+    def test_workflow_declares_manual_trigger_permissions_and_default_branch_guard(self) -> None:
+        repo_root = Path(__file__).resolve().parent.parent
+        wf_text = (repo_root / ".github" / "workflows" / "docs-drift-audit.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("workflow_dispatch:", wf_text)
+        self.assertIn("# schedule:", wf_text)
+        self.assertIn("contents: read", wf_text)
+        self.assertIn("issues: write", wf_text)
+        self.assertIn("persist-credentials: false", wf_text)
+        self.assertIn("github.event.repository.default_branch", wf_text)
 
 
 if __name__ == "__main__":
     unittest.main()
-
