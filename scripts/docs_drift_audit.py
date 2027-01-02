@@ -370,6 +370,11 @@ def build_audit_body(ctx: AuditContext, repo_root: Path | None = None) -> str:
             "- [ ] **Shipped release claims (release tag unknown):** "
             "Identify the latest published release tag and verify documented CLI playback, sound packs, and config keys against it."
         )
+    elif ctx.sample_mode:
+        shipped_line = (
+            f"- [ ] **Sample local tag `{ctx.latest_stable_tag}` (`{short_tag_sha}`, unverified against GitHub Releases):** "
+            f"Confirm `{ctx.latest_stable_tag}` is the latest published release and verify documented CLI playback, sound packs, and config keys against it."
+        )
     else:
         shipped_line = (
             f"- [ ] **Shipped in `{ctx.latest_stable_tag}` (`{short_tag_sha}`):** "
@@ -398,7 +403,7 @@ def build_audit_body(ctx: AuditContext, repo_root: Path | None = None) -> str:
         f"- **Repository:** `{ctx.repo}`\n"
         f"- **Audit date (UTC):** `{ctx.audit_date}`\n"
         f"- **Reviewed checkout revision:** `{ctx.default_branch}` (`{short_rev}`)\n"
-        f"- **Latest stable release tag:** `{ctx.latest_stable_tag}` (`{short_tag_sha}`)\n"
+        f"- **Latest stable release tag:** `{ctx.latest_stable_tag}` (`{short_tag_sha}`{' ? local sample tag, unverified against GitHub Releases' if ctx.sample_mode and ctx.latest_stable_tag != 'unknown' else ''})\n"
         f"- **Snapshot alignment:** {snapshot_note}\n"
         f"- **Baseline status:** `{'pre-baseline (#219 open)' if ctx.pre_baseline else 'post-baseline'}`\n"
         f"{sample_note}\n"

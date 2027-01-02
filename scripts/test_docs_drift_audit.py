@@ -386,6 +386,28 @@ class DocsDriftAuditTests(unittest.TestCase):
             self.assertIn("- [ ] **Shipped release claims (release tag unknown):**", body)
             self.assertNotIn("sample-only (no local release tag)", body)
 
+
+    def test_sample_mode_with_local_tag_marks_tag_unverified(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tag_list = unittest.mock.Mock(stdout="v0.9.0\n")
+            tag_sha = unittest.mock.Mock(stdout="1111112222223333\n")
+            with patch("subprocess.run", side_effect=[tag_list, tag_sha]):
+                tag, sha = audit._read_local_sample_tag(Path(tmp))
+            self.assertEqual((tag, sha), ("v0.9.0", "1111112222223333"))
+            ctx = audit.AuditContext(
+                repo="Muneer320/klicky",
+                default_branch="master",
+                reviewed_revision="abcdef1234567890",
+                latest_stable_tag=tag,
+                latest_stable_sha=sha,
+                audit_date="2026-12-30",
+                pre_baseline=True,
+                sample_mode=True,
+            )
+            body = audit.build_audit_body(ctx, repo_root=Path(tmp))
+            self.assertIn("unverified against GitHub Releases", body)
+            self.assertNotIn("- [ ] **Shipped in `v0.9.0`", body)
+
     def test_publish_refuses_feature_branch_checkout(self) -> None:
         client = FakeAuditClient()
         with tempfile.TemporaryDirectory() as tmp:
