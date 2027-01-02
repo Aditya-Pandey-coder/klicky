@@ -265,6 +265,26 @@ class DocsDriftAuditTests(unittest.TestCase):
         self.assertIn("`v0.9.0`", msg)
         self.assertNotIn("`unknown` (`unknown`)", msg)
 
+
+    def test_releases_pagination_exceeding_max_pages_fails_closed(self) -> None:
+        client = FakeAuditClient(
+            releases_pages=[
+                [{"tag_name": "v1.0.0-rc.1", "prerelease": True, "draft": False}],
+                [{"tag_name": "v0.9.0", "prerelease": False, "draft": False}],
+            ]
+        )
+        with patch.object(audit, "MAX_PAGES", 1):
+            with self.assertRaises(audit.AuditError):
+                audit.run_audit(
+                    client,
+                    publish=True,
+                    pre_baseline_override=None,
+                    audit_date="2026-12-30",
+                    reviewed_revision="abcdef1234567890",
+                    expected_sha="abcdef1234567890",
+                )
+        self.assertEqual(client.created_issues, [])
+
     def test_derives_post_baseline_mode_when_issue_219_is_closed(self) -> None:
         client = FakeAuditClient(baseline_state="closed")
         code, msg = audit.run_audit(

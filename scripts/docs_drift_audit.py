@@ -202,8 +202,9 @@ class GitHubAuditClient:
                     return tag, self.fetch_tag_commit_sha(tag)
             next_url = _parse_next_link(link_header)
             pages += 1
+        if next_url is not None:
+            raise AuditError("Releases pagination exceeded safety limit")
         return "unknown", "unknown"
-
     def fetch_open_issues(self) -> list[dict]:
         query = urllib.parse.urlencode({"state": "open", "per_page": "100", "page": "1"})
         next_url: str | None = f"{API_ROOT}/repos/{self.repo}/issues?{query}"
