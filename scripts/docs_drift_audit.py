@@ -267,6 +267,40 @@ def resolve_checkout_head_sha(
             )
     return sha
 
+
+def verify_publish_branch(
+    repo_root: Path | None,
+    default_branch: str,
+    *,
+    env_ref: str | None = None,
+) -> None:
+    """Fail closed if --publish runs from a non-default branch."""
+    expected_ref = f"refs/heads/{default_branch}"
+    raw_ref = (env_ref if env_ref is not None else os.environ.get("GITHUB_REF", "")).strip()
+    if raw_ref:
+        if raw_ref != expected_ref:
+            raise AuditError(
+                f"Refusing to publish from non-default ref {raw_ref!r}; expected {expected_ref!r}."
+            )
+        return
+    if repo_root is not None:
+        try:
+            proc = subprocess.run(
+                ["git", "symbolic-ref", "--quiet", "HEAD"],
+                cwd=repo_root,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            head_ref = proc.stdout.strip()
+        except (OSError, subprocess.CalledProcessError):
+            head_ref = ""
+        if head_ref and head_ref != expected_ref:
+            raise AuditError(
+                f"Refusing to publish from feature branch {head_ref!r}; expected {expected_ref!r}."
+            )
+
+
 def _read_local_sample_tag(repo_root: Path) -> tuple[str, str]:
     try:
         proc = subprocess.run(
@@ -289,7 +323,7 @@ def _read_local_sample_tag(repo_root: Path) -> tuple[str, str]:
                 return tag, sha_proc.stdout.strip() or "unknown"
     except (OSError, subprocess.CalledProcessError):
         pass
-    return "sample-only (no local release tag)", "unknown"
+    return "unknown", "unknown"
 
 
 def build_audit_title(ctx: AuditContext) -> str:
@@ -415,6 +449,8 @@ def run_audit(
         return 0, f"Skipped audit: repository {client.repo} is archived or disabled."
 
     default_branch = str(repo_meta.get("default_branch") or "master")
+    if publish:
+        verify_publish_branch(repo_root, default_branch)
     open_issues = client.fetch_open_issues()
     existing = find_existing_audit_issue(open_issues)
     if existing is not None:

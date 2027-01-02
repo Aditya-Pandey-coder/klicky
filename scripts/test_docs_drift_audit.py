@@ -146,6 +146,7 @@ class DocsDriftAuditTests(unittest.TestCase):
             pre_baseline_override=None,
             audit_date="2026-12-30",
             reviewed_revision="abcdef1234567890",
+            expected_sha="abcdef1234567890",
         )
         self.assertEqual(code, 0)
         self.assertEqual(len(client.created_issues), 1)
@@ -357,6 +358,45 @@ class DocsDriftAuditTests(unittest.TestCase):
         self.assertEqual(client.closed_issues, [901])
         self.assertIn("#900", msg)
 
+
+    def test_sample_mode_without_local_tags_uses_unknown_release_handling(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            no_tags = unittest.mock.Mock(stdout="")
+            with patch("subprocess.run", return_value=no_tags):
+                tag, sha = audit._read_local_sample_tag(Path(tmp))
+            self.assertEqual((tag, sha), ("unknown", "unknown"))
+            ctx = audit.AuditContext(
+                repo="Muneer320/klicky",
+                default_branch="master",
+                reviewed_revision="abcdef1234567890",
+                latest_stable_tag=tag,
+                latest_stable_sha=sha,
+                audit_date="2026-12-30",
+                pre_baseline=True,
+                sample_mode=True,
+            )
+            body = audit.build_audit_body(ctx, repo_root=Path(tmp))
+            self.assertIn("Release tag or target commit is unknown", body)
+            self.assertIn("- [ ] **Shipped release claims (release tag unknown):**", body)
+            self.assertNotIn("sample-only (no local release tag)", body)
+
+    def test_publish_refuses_feature_branch_checkout(self) -> None:
+        client = FakeAuditClient()
+        with tempfile.TemporaryDirectory() as tmp:
+            branch_proc = unittest.mock.Mock(stdout="refs/heads/feat/docs-drift-audit-517\n")
+            with patch("subprocess.run", return_value=branch_proc):
+                with self.assertRaises(audit.AuditError):
+                    audit.run_audit(
+                        client,
+                        publish=True,
+                        pre_baseline_override=None,
+                        audit_date="2026-12-30",
+                        repo_root=Path(tmp),
+                        reviewed_revision="abcdef1234567890",
+                        expected_sha="abcdef1234567890",
+                    )
+        self.assertEqual(client.created_issues, [])
+
     def test_workflow_declares_manual_trigger_permissions_and_default_branch_guard(self) -> None:
         repo_root = Path(__file__).resolve().parent.parent
         wf_text = (repo_root / ".github" / "workflows" / "docs-drift-audit.yml").read_text(
@@ -368,6 +408,7 @@ class DocsDriftAuditTests(unittest.TestCase):
         self.assertIn("issues: write", wf_text)
         self.assertIn("persist-credentials: false", wf_text)
         self.assertIn("github.event.repository.default_branch", wf_text)
+        self.assertIn("ref: ${{ github.sha }}", wf_text)
         self.assertIn("--expected-sha", wf_text)
 
 

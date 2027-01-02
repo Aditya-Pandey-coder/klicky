@@ -313,4 +313,4 @@ Public documentation uses direct technical language, minimal emoji, and no em da
 
 ## Documentation drift and release-alignment audit
 
-Maintainers can run `.github/workflows/docs-drift-audit.yml` via `workflow_dispatch` (or inspect a local sample with `python3 -B scripts/docs_drift_audit.py --sample` and run offline tests with `python3 -B -m unittest scripts/test_docs_drift_audit.py`) to open or refresh a single bounded triage issue marked `[Pre-baseline]` until `#219` closes.
+Maintainers can run `.github/workflows/docs-drift-audit.yml` via `workflow_dispatch` (or inspect a local sample with `python3 -B scripts/docs_drift_audit.py --sample` and run offline tests with `python3 -B -m unittest scripts/test_docs_drift_audit.py`) to open a single bounded triage issue (or skip if one is already open) marked `[Pre-baseline]` until `#219` closes.
