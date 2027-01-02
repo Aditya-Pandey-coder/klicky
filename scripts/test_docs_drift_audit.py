@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -118,6 +119,11 @@ class FakeAuditClient(audit.GitHubAuditClient):
 
 
 class DocsDriftAuditTests(unittest.TestCase):
+    def setUp(self) -> None:
+        env_patcher = patch.dict(os.environ, {}, clear=True)
+        env_patcher.start()
+        self.addCleanup(env_patcher.stop)
+
     def test_surface_table_renders_each_surface_on_its_own_markdown_row(self) -> None:
         ctx = audit.AuditContext(
             repo="Muneer320/klicky",
